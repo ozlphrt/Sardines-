@@ -1,5 +1,10 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js'
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
 import { FlockManager } from './FlockManager.js'
 import { FishBehavior } from './Fish.js'
 import { FishRenderer } from './FishRenderer.js'
@@ -8,7 +13,24 @@ import { UnderwaterEnvironment, UnderwaterConfig } from './UnderwaterEnvironment
 // Wall system removed
 import { SeaFloorModel, SeaFloorConfig } from './SeaFloorModel.js'
 import { SharkRenderer } from './SharkRenderer.js'
+import { KelpForest } from './KelpForest.js'
+import { JellyfishBloom } from './JellyfishBloom.js'
 import { useSimulationStore } from '../stores/simulationStore.js'
+import {
+  updateWaterCausticsTime,
+  setWaterCausticsMultiplier,
+  setHeroShadowsEnabled,
+  updateHeroShadows,
+  disposeWaterCaustics,
+} from './shaders/waterCaustics.js'
+import { updateFlowMapUniforms, disposeFlowMap } from './shaders/flowMap.js'
+import { setFresnelRimMultiplier } from './shaders/fresnelRim.js'
+import { createGodRaysPass, updateGodRaysUniforms } from './shaders/godRaysPass.js'
+import {
+  createVolumetricLightingPass,
+  updateVolumetricLightingUniforms,
+} from './shaders/volumetricLightingPass.js'
+import { disposeProceduralSurfaceMaps } from './shaders/proceduralSurfaceMaps.js'
 
 export interface SceneStats {
   fps: number
@@ -33,14 +55,23 @@ export class SardinesScene {
   private underwaterEnvironment: UnderwaterEnvironment | null = null
   // Wall system removed
   private seaFloorModel: SeaFloorModel | null = null
+  private kelpForest: KelpForest | null = null
+  private jellyfishBloom: JellyfishBloom | null = null
   private swimmableAreaGroup: THREE.Group | null = null
+  private envRenderTarget: THREE.WebGLRenderTarget | null = null
+  private composer: EffectComposer
+  private volumetricPass: ShaderPass
+  private godRaysPass: ShaderPass
+  private bloomPass: UnrealBloomPass
+  private outputPass: OutputPass
+  private sunDirection: THREE.Vector3 = new THREE.Vector3(50, 200, 50).normalize()
 
   private isPaused: boolean = false
   private lastTime: number = 0
-  private currentCameraMode: string = 'action'
+  private currentCameraMode: string = 'dolly-cam'
 
   // Smooth cinematic camera tracking vectors (framerate-independent low-pass filters)
-  private smoothCameraPos: THREE.Vector3 = new THREE.Vector3(35, 22, 55)
+  private smoothCameraPos: THREE.Vector3 = new THREE.Vector3(68, 16, 0)
   private smoothCameraTarget: THREE.Vector3 = new THREE.Vector3(0, 20, 0)
   private smoothForward: THREE.Vector3 = new THREE.Vector3(0, 0, 1)
   private smoothRight: THREE.Vector3 = new THREE.Vector3(1, 0, 0)
@@ -66,7 +97,7 @@ export class SardinesScene {
       0.1, // Near plane
       2000 // Far plane
     )
-    this.camera.position.set(35, 22, 55) // Centered on sardine school with dynamic action cam
+    this.camera.position.set(68, 16, 0) // Centered on sardine school with cinematic dolly view
 
     // Renderer configuration
     this.renderer = new THREE.WebGLRenderer({
@@ -78,6 +109,9 @@ export class SardinesScene {
     const initialResScale = useSimulationStore.getState().parameters.rendering?.resolutionScale ?? 1.0
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.0) * initialResScale)
     this.renderer.shadowMap.enabled = false // Disable shadows to avoid shader issues
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.08
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace
 
     // Controls
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
@@ -107,6 +141,35 @@ export class SardinesScene {
     // Setup environment
     this.setupEnvironment()
 
+    // Setup linear-HDR post-processing pipeline (RenderPass -> God Rays -> Selective Bloom -> ACES OutputPass)
+    const pixelRatio = this.renderer.getPixelRatio()
+    const rtWidth = Math.max(1, Math.floor(container.clientWidth * pixelRatio))
+    const rtHeight = Math.max(1, Math.floor(container.clientHeight * pixelRatio))
+    const composerRT = new THREE.WebGLRenderTarget(rtWidth, rtHeight, {
+      type: THREE.HalfFloatType,
+      samples: 0,
+    })
+    this.composer = new EffectComposer(this.renderer, composerRT)
+    this.composer.setPixelRatio(pixelRatio)
+    this.composer.setSize(container.clientWidth, container.clientHeight)
+
+    const renderPass = new RenderPass(this.scene, this.camera)
+    this.volumetricPass = createVolumetricLightingPass()
+    this.godRaysPass = createGodRaysPass()
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(container.clientWidth, container.clientHeight),
+      0.28, // strength: subtle shimmer on bright scale glints
+      0.35, // radius: tight halo
+      0.92  // threshold: selective HDR highlights only
+    )
+    this.outputPass = new OutputPass()
+
+    this.composer.addPass(renderPass)
+    this.composer.addPass(this.volumetricPass)
+    this.composer.addPass(this.godRaysPass)
+    this.composer.addPass(this.bloomPass)
+    this.composer.addPass(this.outputPass)
+
     // Handle window resize
     window.addEventListener('resize', this.handleResize.bind(this))
 
@@ -126,6 +189,15 @@ export class SardinesScene {
 
     // Initialize sea floor model
     this.initializeSeaFloorModel()
+
+    // Initialize instanced kelp forest around seabed perimeter
+    this.kelpForest = new KelpForest(this.scene)
+
+    // Initialize translucent refractive jellyfish bloom
+    this.jellyfishBloom = new JellyfishBloom(this.scene)
+
+    // Sync initial Visual FX parameters from store
+    this.syncVisualFX(useSimulationStore.getState().parameters.rendering)
 
     // Subscribe to store changes for live parameter updates
     this.subscribeToStoreChanges()
@@ -171,37 +243,37 @@ export class SardinesScene {
 
   private setupLighting(): void {
     // 1. Ambient oceanic light (filtered deep blue)
-    const ambientLight = new THREE.AmbientLight(0x0a2a4a, 1.0)
+    const ambientLight = new THREE.AmbientLight(0x0a2a4a, 0.85)
     ambientLight.name = 'ambientLight'
     this.scene.add(ambientLight)
 
     // 2. High-performance Hemisphere light: blends deep water cyan above with warm golden sand bounce below
     // Zero distance attenuation loops, mathematically optimal for 25,000 PBR fish!
-    const hemiLight = new THREE.HemisphereLight(0x4fc3f7, 0xe0c088, 1.2)
+    const hemiLight = new THREE.HemisphereLight(0x4fc3f7, 0xe0c088, 1.25)
     hemiLight.name = 'hemiLight'
     this.scene.add(hemiLight)
 
     // 3. Main directional sunlight through the water surface
-    const directionalLight = new THREE.DirectionalLight(0xffffff, 1.4)
+    const directionalLight = new THREE.DirectionalLight(0xffffff, 1.65)
     directionalLight.name = 'mainLight'
     directionalLight.position.set(50, 200, 50)
     directionalLight.castShadow = false
     this.scene.add(directionalLight)
 
     // 4. Secondary directional fill light
-    const fillLight = new THREE.DirectionalLight(0x80deea, 0.6)
+    const fillLight = new THREE.DirectionalLight(0x80deea, 0.65)
     fillLight.name = 'fillLight'
     fillLight.position.set(-60, 100, -60)
     this.scene.add(fillLight)
 
     // 5. Lateral metallic shine light for glistening sardine scales
-    const shineLight = new THREE.DirectionalLight(0xe1f5fe, 0.8)
+    const shineLight = new THREE.DirectionalLight(0xe1f5fe, 0.95)
     shineLight.name = 'shineLight'
     shineLight.position.set(120, 20, 0)
     this.scene.add(shineLight)
 
     // 6. Upward directional light simulating sand seafloor albedo bounce
-    const floorBounce = new THREE.DirectionalLight(0xfff8dc, 0.7)
+    const floorBounce = new THREE.DirectionalLight(0xfff8dc, 0.65)
     floorBounce.name = 'floorBounce'
     floorBounce.position.set(0, -60, 0)
     floorBounce.target.position.set(0, 50, 0)
@@ -268,10 +340,10 @@ export class SardinesScene {
 
   private initializeUnderwaterEnvironment(): void {
     const config: UnderwaterConfig = {
-      rayCount: 40,
+      rayCount: 16,
       rayRadius: 25,
       rayHeight: 350,
-      rayOpacity: 0.035 // Halved intensity to make them more subtle
+      rayOpacity: 0.045
     }
 
     this.underwaterEnvironment = new UnderwaterEnvironment(this.scene, config)
@@ -287,27 +359,68 @@ export class SardinesScene {
     // Add distance-based fog
     this.scene.fog = new THREE.FogExp2(fogColor, r.fogDensity || 0.012)
 
-    // Create a procedural high-quality environment map
+    // Create a procedural high-contrast underwater environment map
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer)
     pmremGenerator.compileEquirectangularShader()
 
-    // Create a procedural "sky" texture
     const canvas = document.createElement('canvas')
-    canvas.width = 128
-    canvas.height = 64
+    canvas.width = 512
+    canvas.height = 256
     const context = canvas.getContext('2d')
     if (context) {
-      const gradient = context.createLinearGradient(0, 0, 0, 64)
-      gradient.addColorStop(0, '#ffffff')   // Bright surface
-      gradient.addColorStop(0.5, '#4facfe') // Mid blue
-      gradient.addColorStop(1, '#1a3d5c')   // Dark deep
+      // Base vertical depth gradient: Snell's-window zenith -> cyan mid-water -> warm muted sand nadir
+      const gradient = context.createLinearGradient(0, 0, 0, canvas.height)
+      gradient.addColorStop(0.0, '#f0fbff')
+      gradient.addColorStop(0.14, '#8ce6ff')
+      gradient.addColorStop(0.30, '#2f95c4')
+      gradient.addColorStop(0.48, '#0f4c70')
+      gradient.addColorStop(0.65, '#08273e')
+      gradient.addColorStop(0.86, '#122d3d')
+      gradient.addColorStop(1.0, '#334542')
       context.fillStyle = gradient
-      context.fillRect(0, 0, 128, 64)
+      context.fillRect(0, 0, canvas.width, canvas.height)
+
+      // Overhead off-zenith sun glare for crisp directional metallic specular glints
+      const sunGlare = context.createRadialGradient(320, 26, 6, 320, 26, 110)
+      sunGlare.addColorStop(0.0, 'rgba(255, 255, 255, 0.95)')
+      sunGlare.addColorStop(0.28, 'rgba(200, 244, 255, 0.55)')
+      sunGlare.addColorStop(0.65, 'rgba(110, 210, 245, 0.16)')
+      sunGlare.addColorStop(1.0, 'rgba(47, 149, 196, 0.0)')
+      context.fillStyle = sunGlare
+      context.fillRect(0, 0, canvas.width, canvas.height)
+
+      // Subtle horizontal surface-ripple highlight bands in the top ~22% so banking fish sparkle
+      const rippleBands = [
+        { x: 96, y: 18, rx: 64, ry: 5, a: 0.28 },
+        { x: 218, y: 34, rx: 52, ry: 4, a: 0.22 },
+        { x: 412, y: 24, rx: 72, ry: 5, a: 0.25 },
+        { x: 148, y: 46, rx: 44, ry: 3.5, a: 0.18 },
+        { x: 368, y: 50, rx: 58, ry: 4, a: 0.16 },
+        { x: 44, y: 32, rx: 38, ry: 3.5, a: 0.20 },
+      ]
+      for (const band of rippleBands) {
+        context.save()
+        context.translate(band.x, band.y)
+        context.scale(band.rx, band.ry)
+        const rg = context.createRadialGradient(0, 0, 0, 0, 0, 1)
+        rg.addColorStop(0.0, `rgba(235, 252, 255, ${band.a})`)
+        rg.addColorStop(1.0, 'rgba(140, 230, 255, 0.0)')
+        context.fillStyle = rg
+        context.beginPath()
+        context.arc(0, 0, 1, 0, Math.PI * 2)
+        context.fill()
+        context.restore()
+      }
     }
+
     const texture = new THREE.CanvasTexture(canvas)
+    texture.colorSpace = THREE.SRGBColorSpace
     texture.mapping = THREE.EquirectangularReflectionMapping
 
-    this.scene.environment = pmremGenerator.fromEquirectangular(texture).texture
+    this.envRenderTarget = pmremGenerator.fromEquirectangular(texture)
+    this.scene.environment = this.envRenderTarget.texture
+    texture.dispose()
+    pmremGenerator.dispose()
 
     // CRITICAL: Initialize the underwater environment (including sand floor)
     this.initializeUnderwaterEnvironment()
@@ -333,6 +446,10 @@ export class SardinesScene {
     // Load the model asynchronously if enabled
     if (seaFloorParams.enabled) {
       this.seaFloorModel.loadModel().then(() => {
+        const terrain = this.seaFloorModel?.getModel()
+        if (terrain && this.kelpForest) {
+          this.kelpForest.alignToTerrain(terrain)
+        }
         console.log('🌊 Sea floor model loaded and added to scene')
       }).catch((error) => {
         console.error('❌ Failed to load sea floor model:', error)
@@ -348,10 +465,13 @@ export class SardinesScene {
     const height = container.clientHeight
 
     const resScale = useSimulationStore.getState().parameters.rendering?.resolutionScale ?? 1.0
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.0) * resScale)
+    const pixelRatio = Math.min(window.devicePixelRatio, 1.0) * resScale
+    this.renderer.setPixelRatio(pixelRatio)
     this.camera.aspect = width / height
     this.camera.updateProjectionMatrix()
     this.renderer.setSize(width, height)
+    this.composer.setPixelRatio(pixelRatio)
+    this.composer.setSize(width, height)
   }
 
   private elapsedTime: number = 0
@@ -360,7 +480,8 @@ export class SardinesScene {
     if (this.isPaused) return
 
     const currentTime = performance.now()
-    const deltaTime = Math.min((currentTime - this.lastTime) / 1000, 0.05) // Cap at 20fps for physics stability
+    const rawFrameMs = currentTime - this.lastTime
+    const deltaTime = Math.min(rawFrameMs / 1000, 0.05) // Cap simulation step at 20fps for physics stability
     this.lastTime = currentTime
     this.elapsedTime += deltaTime
 
@@ -425,25 +546,55 @@ export class SardinesScene {
       }
     }
 
-    // 3. Update underwater environment
+    // 3. Update underwater environment, kelp sway, flow map, caustics, hero shadows & event bubbles
+    const vortexStatus = this.gpuFlockManager
+      ? this.gpuFlockManager.getVortexStatus()
+      : { active: false, factor: 0 }
+    updateFlowMapUniforms(deltaTime, vortexStatus)
+
     if (this.underwaterEnvironment) {
       this.underwaterEnvironment.update(deltaTime)
+      this.underwaterEnvironment.updateBubbles(deltaTime, predatorPositions, vortexStatus)
     }
+    if (this.kelpForest) {
+      this.kelpForest.update(deltaTime)
+    }
+    if (this.jellyfishBloom) {
+      this.jellyfishBloom.update(deltaTime)
+    }
+    updateWaterCausticsTime(deltaTime)
+
+    const sharkHeadings = this.sharkRenderer ? this.sharkRenderer.getHeadings() : []
+    const sharkScale = useSimulationStore.getState().parameters.behavior.sharkScale ?? 8.5
+    const schoolCenters = this.gpuFlockManager ? this.gpuFlockManager.getSchools().map(s => s.center) : []
+    updateHeroShadows(predatorPositions, sharkHeadings, sharkScale, schoolCenters)
 
     // Wall system removed - no walls or grids
 
     // Update special cameras (follow/action/single-fish modes) with framerate-independent damping
     this.updateSpecialCameras(deltaTime)
 
-    // Record frame time for FPS calculation
-    const frameTime = deltaTime * 1000
-    this.frameTimeHistory.push(frameTime)
-    if (this.frameTimeHistory.length > 60) {
-      this.frameTimeHistory.shift()
+    // Record true frame time for accurate FPS calculation (uncapped by physics dt clamp)
+    if (rawFrameMs > 0) {
+      this.frameTimeHistory.push(rawFrameMs)
+      if (this.frameTimeHistory.length > 60) {
+        this.frameTimeHistory.shift()
+      }
     }
 
-    // Render scene
-    this.renderer.render(this.scene, this.camera)
+    // Render scene via HDR post-processing composer (bypass directly to native ACES output when FX passes disabled)
+    if (this.volumetricPass.enabled || this.bloomPass.enabled || this.godRaysPass.enabled) {
+      if (this.volumetricPass.enabled) {
+        const isNight = Boolean(useSimulationStore.getState().parameters.rendering.bioluminescenceEnabled)
+        updateVolumetricLightingUniforms(this.volumetricPass, this.camera, this.sunDirection, isNight ? 1.0 : 0.0)
+      }
+      if (this.godRaysPass.enabled) {
+        updateGodRaysUniforms(this.godRaysPass, this.camera, this.sunDirection)
+      }
+      this.composer.render(deltaTime)
+    } else {
+      this.renderer.render(this.scene, this.camera)
+    }
   }
 
   public updateParameters(parameters: any): void {
@@ -682,6 +833,7 @@ export class SardinesScene {
       if (state.parameters === lastParameters && state.whirlpoolTrigger === lastWhirlpoolTrigger) {
         return
       }
+      const prevRendering = lastParameters.rendering
       lastParameters = state.parameters
       lastWhirlpoolTrigger = state.whirlpoolTrigger
 
@@ -710,95 +862,96 @@ export class SardinesScene {
         }
       }
 
-      if (this.fishRenderer) {
-        // Update lighting intensity and material properties real-time
-        if (state.parameters.rendering) {
-          const r = state.parameters.rendering
-          this.fishRenderer.updateMaterial({
-            metalness: r.metalness,
-            roughness: r.roughness,
-            envMapIntensity: r.envMapIntensity,
-            emissiveIntensity: r.emissiveIntensity
-          })
+      // Scene-level rendering updates (apply regardless of GPU vs CPU flock renderer)
+      if (state.parameters.rendering) {
+        const r = state.parameters.rendering
 
-          if (r.lightingIntensity !== undefined) {
-            const mainLight = this.scene.getObjectByName('mainLight') as THREE.DirectionalLight
-            if (mainLight) mainLight.intensity = r.lightingIntensity * 1.2
-            const fillLight = this.scene.getObjectByName('fillLight') as THREE.DirectionalLight
-            if (fillLight) fillLight.intensity = r.lightingIntensity * 0.5
+        if (r.lightingIntensity !== undefined && r.lightingIntensity !== prevRendering.lightingIntensity) {
+          const mainLight = this.scene.getObjectByName('mainLight') as THREE.DirectionalLight
+          if (mainLight) mainLight.intensity = r.lightingIntensity * 0.825
+          const fillLight = this.scene.getObjectByName('fillLight') as THREE.DirectionalLight
+          if (fillLight) fillLight.intensity = r.lightingIntensity * 0.325
+        }
+
+        if (
+          (r.fogColor !== undefined && r.fogColor !== prevRendering.fogColor) ||
+          (r.fogDensity !== undefined && r.fogDensity !== prevRendering.fogDensity)
+        ) {
+          const fogColor = new THREE.Color(r.fogColor)
+          this.scene.background = fogColor
+          if (this.scene.fog instanceof THREE.FogExp2) {
+            this.scene.fog.color = fogColor
+            this.scene.fog.density = r.fogDensity
+          }
+        }
+
+        if (r.blueFilterIntensity !== undefined && r.blueFilterIntensity !== prevRendering.blueFilterIntensity) {
+          const ambientLight = this.scene.getObjectByName('ambientLight') as THREE.AmbientLight
+          const mainLight = this.scene.getObjectByName('mainLight') as THREE.DirectionalLight
+
+          if (ambientLight) {
+            // Maintain visibility in deeper blue tint
+            ambientLight.intensity = 0.45 + r.blueFilterIntensity * 0.8
+            const baseColor = new THREE.Color(0x0a2a4a)
+            const deepColor = new THREE.Color(0x020810)
+            ambientLight.color.copy(baseColor).lerp(deepColor, Math.min(r.blueFilterIntensity, 1.0))
           }
 
-          // Update fog real-time
-          if (r.fogColor !== undefined || r.fogDensity !== undefined) {
-            const fogColor = new THREE.Color(r.fogColor)
-            this.scene.background = fogColor
-            if (this.scene.fog instanceof THREE.FogExp2) {
-              this.scene.fog.color = fogColor
-              this.scene.fog.density = r.fogDensity
-            }
+          if (mainLight) {
+            // Sunlight attenuation: deeper water = less direct sun
+            mainLight.intensity = Math.max(0.15, 1.65 - (r.blueFilterIntensity * 1.0))
           }
 
-          // Update blue filter real-time - Enhanced for dramatic impact on ALL actors
-          if (r.blueFilterIntensity !== undefined) {
-            const ambientLight = this.scene.getObjectByName('ambientLight') as THREE.AmbientLight
-            const mainLight = this.scene.getObjectByName('mainLight') as THREE.DirectionalLight
-
-            if (ambientLight) {
-              // Increase ambient intensity to maintain visibility in the blue tint
-              ambientLight.intensity = 0.5 + r.blueFilterIntensity * 0.8 / 1.0
-
-              // Shift from a light blue to a very deep, dark oceanic blue
-              const baseColor = new THREE.Color(0x0a2a4a)
-              const deepColor = new THREE.Color(0x020810)
-              ambientLight.color.copy(baseColor).lerp(deepColor, Math.min(r.blueFilterIntensity, 1.0))
-            }
-
-            if (mainLight) {
-              // Sunlight attenuation: deeper water = less direct sun
-              mainLight.intensity = Math.max(0.1, 1.5 - (r.blueFilterIntensity * 1.0))
-            }
-
-            // Sync fog with filtering intensity for a thicker look
-            if (this.scene.fog instanceof THREE.FogExp2) {
-              const fogBaseColor = new THREE.Color(r.fogColor)
-              const fogDeepColor = new THREE.Color(0x010408)
-              this.scene.fog.color.copy(fogBaseColor).lerp(fogDeepColor, Math.min(r.blueFilterIntensity * 0.7, 1.0))
-              this.scene.background = this.scene.fog.color.clone()
-
-              // Boost density slightly as we "filter" more light
-              this.scene.fog.density = r.fogDensity * (1.0 + r.blueFilterIntensity * 0.5)
-            }
-
-            // CRITICAL: Dampen emissive intensity of actors as we go deeper
-            const actorEmissiveMult = Math.max(0.05, 1.0 - r.blueFilterIntensity * 0.7)
-
-            if (this.fishRenderer) {
-              this.fishRenderer.updateMaterial({
-                metalness: r.metalness,
-                roughness: r.roughness,
-                envMapIntensity: r.envMapIntensity,
-                emissiveIntensity: r.emissiveIntensity * actorEmissiveMult
-              })
-            }
-            if (this.sharkRenderer) {
-              this.sharkRenderer.updateEmissive(actorEmissiveMult * 0.5) // Shark has lower base emissive
-            }
+          if (this.scene.fog instanceof THREE.FogExp2) {
+            const fogBaseColor = new THREE.Color(r.fogColor)
+            const fogDeepColor = new THREE.Color(0x010408)
+            this.scene.fog.color.copy(fogBaseColor).lerp(fogDeepColor, Math.min(r.blueFilterIntensity * 0.7, 1.0))
+            this.scene.background = this.scene.fog.color.clone()
+            this.scene.fog.density = r.fogDensity * (1.0 + r.blueFilterIntensity * 0.5)
           }
 
-          // Handle Species switching
-          if (r.selectedSpecies !== undefined) {
-            if ((this as any)._currentSpecies !== r.selectedSpecies) {
-              (this as any)._currentSpecies = r.selectedSpecies
-              if (this.fishRenderer) {
-                this.fishRenderer.switchSpecies(r.selectedSpecies)
-              }
-            }
+          const actorEmissiveMult = Math.max(0.05, 1.0 - r.blueFilterIntensity * 0.7)
+          if (this.fishRenderer) {
+            this.fishRenderer.updateMaterial({
+              metalness: r.metalness,
+              roughness: r.roughness,
+              envMapIntensity: r.envMapIntensity,
+              emissiveIntensity: r.emissiveIntensity * actorEmissiveMult
+            })
           }
+          if (this.sharkRenderer) {
+            this.sharkRenderer.updateEmissive(actorEmissiveMult * 0.5)
+          }
+        }
 
-          // Handle live resolution scaling
-          if (r.resolutionScale !== undefined && (this as any)._lastResolutionScale !== r.resolutionScale) {
-            (this as any)._lastResolutionScale = r.resolutionScale
-            this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.0) * r.resolutionScale)
+        if (r.resolutionScale !== undefined && r.resolutionScale !== prevRendering.resolutionScale) {
+          const pixelRatio = Math.min(window.devicePixelRatio, 1.0) * r.resolutionScale
+          this.renderer.setPixelRatio(pixelRatio)
+          this.composer.setPixelRatio(pixelRatio)
+          const container = this.renderer.domElement.parentElement
+          if (container) {
+            this.composer.setSize(container.clientWidth, container.clientHeight)
+          }
+        }
+
+        // Sync live Stage 1-4 Visual FX controls
+        this.syncVisualFX(r, prevRendering)
+      }
+
+      if (this.fishRenderer && state.parameters.rendering) {
+        const r = state.parameters.rendering
+        this.fishRenderer.updateMaterial({
+          metalness: r.metalness,
+          roughness: r.roughness,
+          envMapIntensity: r.envMapIntensity,
+          emissiveIntensity: r.emissiveIntensity
+        })
+
+        // Handle Species switching
+        if (r.selectedSpecies !== undefined) {
+          if ((this as any)._currentSpecies !== r.selectedSpecies) {
+            (this as any)._currentSpecies = r.selectedSpecies
+            this.fishRenderer.switchSpecies(r.selectedSpecies)
           }
         }
       }
@@ -835,6 +988,113 @@ export class SardinesScene {
     this.unsubscribes.push(unsub)
   }
 
+  private syncVisualFX(r: any, prev?: any): void {
+    if (!r) return
+    const biolum = Boolean(r.bioluminescenceEnabled)
+    const prevBiolum = prev ? Boolean(prev.bioluminescenceEnabled) : null
+    const biolumChanged = prevBiolum === null || biolum !== prevBiolum
+    const baseCaustics = r.causticsIntensity ?? 1.0
+    const baseFresnel = r.fresnelIntensity ?? 1.0
+    const baseBloomStrength = r.bloomStrength ?? 0.28
+    const baseLight = r.lightingIntensity ?? 2.0
+
+    setWaterCausticsMultiplier(biolum ? baseCaustics * 0.35 : baseCaustics)
+    setFresnelRimMultiplier(biolum ? baseFresnel * 1.45 : baseFresnel)
+
+    if (r.toneMappingExposure !== undefined) {
+      this.renderer.toneMappingExposure = r.toneMappingExposure
+    }
+    if (r.bloomEnabled !== undefined && this.bloomPass) {
+      this.bloomPass.enabled = r.bloomEnabled
+    }
+    if (this.bloomPass) {
+      this.bloomPass.strength = biolum ? Math.max(baseBloomStrength, 0.52) : baseBloomStrength
+    }
+    if (r.godRaysEnabled !== undefined && this.godRaysPass) {
+      this.godRaysPass.enabled = r.godRaysEnabled
+    }
+    if (r.waterSurfaceEnabled !== undefined && this.underwaterEnvironment) {
+      this.underwaterEnvironment.setSurfaceVisible(r.waterSurfaceEnabled)
+    }
+    if (r.mistEnabled !== undefined && this.underwaterEnvironment) {
+      this.underwaterEnvironment.setMistVisible(r.mistEnabled)
+    }
+    if (r.heroShadowsEnabled !== undefined) {
+      setHeroShadowsEnabled(r.heroShadowsEnabled)
+    }
+    if (r.contactAoEnabled !== undefined && this.kelpForest) {
+      this.kelpForest.setContactAoVisible(r.contactAoEnabled)
+    }
+    if (r.kelpEnabled !== undefined && this.kelpForest) {
+      this.kelpForest.setVisible(r.kelpEnabled)
+    }
+    if (r.bubblesEnabled !== undefined && this.underwaterEnvironment) {
+      this.underwaterEnvironment.setBubblesVisible(r.bubblesEnabled)
+    }
+    if (r.jellyfishEnabled !== undefined && this.jellyfishBloom) {
+      this.jellyfishBloom.setVisible(r.jellyfishEnabled)
+    }
+    if (r.volumetricLightingEnabled !== undefined && this.volumetricPass) {
+      const volEnabled = Boolean(r.volumetricLightingEnabled)
+      this.volumetricPass.enabled = volEnabled
+      if (this.underwaterEnvironment) {
+        this.underwaterEnvironment.setRaysOpacityScale(volEnabled ? 0.0 : 1.0)
+      }
+    }
+
+    if (this.underwaterEnvironment) {
+      this.underwaterEnvironment.setBioluminescence(biolum)
+    }
+    if (this.kelpForest) {
+      this.kelpForest.setBioluminescence(biolum)
+    }
+    if (this.jellyfishBloom) {
+      this.jellyfishBloom.setBioluminescence(biolum)
+    }
+    if (this.volumetricPass) {
+      this.volumetricPass.uniforms.uNightAmount.value = biolum ? 1.0 : 0.0
+    }
+
+    if (!biolumChanged) return
+
+    const mainLight = this.scene.getObjectByName('mainLight') as THREE.DirectionalLight | undefined
+    const fillLight = this.scene.getObjectByName('fillLight') as THREE.DirectionalLight | undefined
+    const hemiLight = this.scene.getObjectByName('hemiLight') as THREE.HemisphereLight | undefined
+    const ambientLight = this.scene.getObjectByName('ambientLight') as THREE.AmbientLight | undefined
+    const shineLight = this.scene.getObjectByName('shineLight') as THREE.DirectionalLight | undefined
+
+    if (biolum) {
+      const nightFog = new THREE.Color(0x020711)
+      this.scene.background = nightFog
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color.copy(nightFog)
+      }
+      if (mainLight) mainLight.intensity = 0.38
+      if (fillLight) fillLight.intensity = 0.28
+      if (hemiLight) hemiLight.intensity = 0.45
+      if (ambientLight) {
+        ambientLight.intensity = 0.34
+        ambientLight.color.setHex(0x041226)
+      }
+      if (shineLight) shineLight.intensity = 0.42
+    } else {
+      const dayFog = new THREE.Color(r.fogColor || '#05101a')
+      this.scene.background = dayFog
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color.copy(dayFog)
+        this.scene.fog.density = r.fogDensity ?? 0.007
+      }
+      if (mainLight) mainLight.intensity = baseLight * 0.825
+      if (fillLight) fillLight.intensity = baseLight * 0.325
+      if (hemiLight) hemiLight.intensity = 1.25
+      if (ambientLight) {
+        ambientLight.intensity = 0.85
+        ambientLight.color.setHex(0x0a2a4a)
+      }
+      if (shineLight) shineLight.intensity = 0.95
+    }
+  }
+
   /**
    * Subscribe to sea floor parameter changes
    */
@@ -857,7 +1117,12 @@ export class SardinesScene {
 
         // Load or unload model based on enabled state
         if (seaFloorParams.enabled && !this.seaFloorModel.getModel()) {
-          this.seaFloorModel.loadModel()
+          this.seaFloorModel.loadModel().then(() => {
+            const terrain = this.seaFloorModel?.getModel()
+            if (terrain && this.kelpForest) {
+              this.kelpForest.alignToTerrain(terrain)
+            }
+          })
         } else if (!seaFloorParams.enabled && this.seaFloorModel.getModel()) {
           this.seaFloorModel.dispose()
         }
@@ -903,6 +1168,17 @@ export class SardinesScene {
       this.seaFloorModel.dispose()
       this.seaFloorModel = null
     }
+    if (this.kelpForest) {
+      this.kelpForest.dispose()
+      this.kelpForest = null
+    }
+    if (this.jellyfishBloom) {
+      this.jellyfishBloom.dispose()
+      this.jellyfishBloom = null
+    }
+    disposeWaterCaustics()
+    disposeFlowMap()
+    disposeProceduralSurfaceMaps()
 
     // 4. Dispose Scene Objects
     this.scene.traverse((object) => {
@@ -919,6 +1195,18 @@ export class SardinesScene {
     })
 
     // 5. Cleanup Three.js Core
+    if (this.volumetricPass) this.volumetricPass.dispose()
+    if (this.godRaysPass) this.godRaysPass.dispose()
+    if (this.bloomPass) this.bloomPass.dispose()
+    if (this.outputPass) this.outputPass.dispose()
+    if (this.composer) this.composer.dispose()
+
+    if (this.envRenderTarget) {
+      this.envRenderTarget.dispose()
+      this.envRenderTarget = null
+    }
+    this.scene.environment = null
+
     if (this.controls) {
       this.controls.dispose()
     }

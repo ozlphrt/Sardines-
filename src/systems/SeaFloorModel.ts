@@ -1,5 +1,7 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import { injectWaterCaustics } from './shaders/waterCaustics.js'
+import { getSeaFloorNormalMap } from './shaders/proceduralSurfaceMaps.js'
 
 export interface SeaFloorConfig {
   enabled: boolean
@@ -16,6 +18,7 @@ export class SeaFloorModel {
   private model: THREE.Object3D | null = null
   private loader: GLTFLoader
   private isLoading: boolean = false
+  private isDisposed: boolean = false
   private loadError: string | null = null
 
   constructor(scene: THREE.Scene, config: SeaFloorConfig) {
@@ -40,6 +43,16 @@ export class SeaFloorModel {
         const basePath = (import.meta as any).env.BASE_URL || '/'
         const modelPath = `${basePath}models/underwater_terrain/scene.gltf`
         const gltf = await this.loader.loadAsync(modelPath)
+        if (this.isDisposed) {
+          gltf.scene.traverse((child) => {
+            if (child instanceof THREE.Mesh) {
+              child.geometry.dispose()
+              const mats = Array.isArray(child.material) ? child.material : [child.material]
+              mats.forEach(mat => mat.dispose())
+            }
+          })
+          return
+        }
         this.model = gltf.scene
         console.log('✅ GLTF sea floor model loaded successfully!')
       } catch (gltfError) {
@@ -61,11 +74,52 @@ export class SeaFloorModel {
         this.model.position.copy(this.config.position)
         this.model.rotation.copy(this.config.rotation)
 
-        // Configure shadows
+        // Upgrade unlit/lambert materials to lit PBR MeshStandardMaterial and inject animated water caustics
         this.model.traverse((child) => {
           if (child instanceof THREE.Mesh) {
             child.receiveShadow = this.config.receiveShadows
             child.castShadow = this.config.castShadows
+
+            const upgradeMaterial = (mat: THREE.Material): THREE.Material => {
+              let targetMat = mat
+              if (mat instanceof THREE.MeshBasicMaterial || mat instanceof THREE.MeshLambertMaterial) {
+                const litMat = new THREE.MeshStandardMaterial({
+                  map: mat.map ?? null,
+                  color: mat.color.clone(),
+                  side: mat.side,
+                  transparent: mat.transparent,
+                  opacity: mat.opacity,
+                  roughness: 0.92,
+                  metalness: 0.0,
+                  envMapIntensity: 0.35,
+                  fog: true
+                })
+                if (litMat.map) {
+                  litMat.map.anisotropy = 4
+                }
+                // Dispose replaced material without disposing the shared map texture
+                mat.dispose()
+                targetMat = litMat
+              } else if (mat instanceof THREE.MeshStandardMaterial) {
+                mat.fog = true
+                if (mat.map) mat.map.anisotropy = 4
+              }
+
+              if (targetMat instanceof THREE.MeshStandardMaterial) {
+                if (!targetMat.normalMap) {
+                  targetMat.normalMap = getSeaFloorNormalMap()
+                  targetMat.normalScale = new THREE.Vector2(0.55, 0.55)
+                }
+                injectWaterCaustics(targetMat, { intensity: 1.35, scale: 0.014, receiveHeroShadows: true })
+              }
+              return targetMat
+            }
+
+            if (Array.isArray(child.material)) {
+              child.material = child.material.map(upgradeMaterial)
+            } else if (child.material) {
+              child.material = upgradeMaterial(child.material)
+            }
           }
         })
 
@@ -124,6 +178,7 @@ export class SeaFloorModel {
   }
 
   public dispose(): void {
+    this.isDisposed = true
     if (this.model) {
       // Remove from scene
       this.scene.remove(this.model)

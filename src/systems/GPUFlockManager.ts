@@ -2,6 +2,9 @@ import * as THREE from 'three'
 import { GPUComputationRenderer } from 'three/examples/jsm/misc/GPUComputationRenderer.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { useSimulationStore } from '../stores/simulationStore.js'
+import { injectWaterCaustics } from './shaders/waterCaustics.js'
+import { injectFresnelRim } from './shaders/fresnelRim.js'
+import { getSardineSurfaceMaps } from './shaders/proceduralSurfaceMaps.js'
 
 export interface GPUFlockConfig {
   bounds: THREE.Box3
@@ -370,7 +373,8 @@ export class GPUFlockManager {
   private velocityVariable: any
 
   private instancedMesh: THREE.InstancedMesh | null = null
-  private currentFishCount: number = 25000
+  private isDisposed: boolean = false
+  private currentFishCount: number = 10000
 
   private modelGeometry: THREE.BufferGeometry | null = null
   private modelMaterial: THREE.Material | null = null
@@ -403,14 +407,15 @@ export class GPUFlockManager {
     uTextureVelocity: { value: null as THREE.Texture | null },
     uTime: { value: 0 },
     uModelScale: { value: 2.0 },
-    uUndulationAmplitude: { value: 0.22 }
+    uUndulationAmplitude: { value: 0.22 },
+    uSpeciesMode: { value: 0 }
   }
 
   constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene, config: GPUFlockConfig) {
     this.renderer = renderer
     this.scene = scene
     this.bounds = config.bounds
-    this.currentFishCount = config.initialCount || 25000
+    this.currentFishCount = config.initialCount || 10000
 
     const texSize = this.currentFishCount > 25600 ? HIGH_TEXTURE_SIZE : BASE_TEXTURE_SIZE
     this.textureWidth = texSize
@@ -418,6 +423,7 @@ export class GPUFlockManager {
     this.maxCapacity = texSize * texSize
 
     this.initGPUComputation()
+    this.setSpecies(useSimulationStore.getState().parameters.rendering.selectedSpecies || 'sardine')
 
     // Initialize immediate procedural fish mesh so fish are 100% visible immediately from frame 0
     this.initDefaultGeometry()
@@ -566,8 +572,8 @@ export class GPUFlockManager {
     this.modelMaterial = new THREE.MeshStandardMaterial({
       color: 0x90caf9,
       metalness: r.metalness ?? 0.8,
-      roughness: r.roughness ?? 0.2,
-      envMapIntensity: r.envMapIntensity ?? 1.5,
+      roughness: r.roughness ?? 0.45,
+      envMapIntensity: r.envMapIntensity ?? 0.9,
       emissive: new THREE.Color(0x113355),
       emissiveIntensity: 0.3,
       side: THREE.DoubleSide
@@ -583,6 +589,16 @@ export class GPUFlockManager {
 
     try {
       const gltf = await loader.loadAsync('scene.gltf')
+      if (this.isDisposed) {
+        gltf.scene.traverse((child) => {
+          if (child instanceof THREE.Mesh) {
+            child.geometry.dispose()
+            const mats = Array.isArray(child.material) ? child.material : [child.material]
+            mats.forEach(m => m.dispose())
+          }
+        })
+        return
+      }
       let fishMesh: THREE.Mesh | null = null
       gltf.scene.traverse((child) => {
         if (child instanceof THREE.Mesh && !fishMesh) fishMesh = child
@@ -613,11 +629,19 @@ export class GPUFlockManager {
         material.side = THREE.DoubleSide
         if (material instanceof THREE.MeshStandardMaterial) {
           material.metalness = r.metalness ?? 0.8
-          material.roughness = r.roughness ?? 0.2
-          material.envMapIntensity = r.envMapIntensity ?? 1.5
+          material.roughness = r.roughness ?? 0.45
+          material.envMapIntensity = r.envMapIntensity ?? 0.9
           material.emissive = new THREE.Color(0x113355)
           material.emissiveIntensity = r.emissiveIntensity ?? 0.3
           material.fog = true
+          const { normalMap, roughnessMap } = getSardineSurfaceMaps()
+          if (!material.normalMap) {
+            material.normalMap = normalMap
+            material.normalScale = new THREE.Vector2(0.32, 0.32)
+          }
+          if (!material.roughnessMap) {
+            material.roughnessMap = roughnessMap
+          }
           if (material.map) material.map.anisotropy = 4
           if (material.normalMap) material.normalMap.anisotropy = 4
         }
@@ -671,6 +695,16 @@ export class GPUFlockManager {
 
     // Inject custom GPU Boids sampling into material shaders
     this.setupCustomShader(material)
+    injectWaterCaustics(material, { intensity: 0.38, scale: 0.014, isWorldSpaceTransformed: true })
+    injectFresnelRim(material, {
+      color: 0x9cecff,
+      intensity: 0.65,
+      power: 3.4,
+      bottomBias: 0.35,
+      fadeStart: 120.0,
+      fadeEnd: 320.0,
+      isWorldSpaceTransformed: true,
+    })
 
     const mesh = new THREE.InstancedMesh(geometry, material, this.maxCapacity)
 
@@ -700,6 +734,7 @@ export class GPUFlockManager {
       shader.uniforms.uTime = sharedUniforms.uTime
       shader.uniforms.uModelScale = sharedUniforms.uModelScale
       shader.uniforms.uUndulationAmplitude = sharedUniforms.uUndulationAmplitude
+      shader.uniforms.uSpeciesMode = sharedUniforms.uSpeciesMode
 
       // Insert attribute and uniform declarations after #include <common>
       // so that #version 300 es remains the first line in WebGL2!
@@ -709,6 +744,7 @@ export class GPUFlockManager {
         #include <common>
         attribute vec2 aInstanceUV;
         attribute vec3 aInstanceDNA;
+        varying vec3 vSpeciesDNA;
         uniform sampler2D uTexturePosition;
         uniform sampler2D uTextureVelocity;
         uniform float uTime;
@@ -740,6 +776,7 @@ export class GPUFlockManager {
         '#include <begin_vertex>',
         `
         #include <begin_vertex>
+        vSpeciesDNA = aInstanceDNA;
         vec3 worldFishPos = posData.xyz;
 
         // Realistic carangiform swimming spine wave (head-to-tail propagation)
@@ -797,6 +834,38 @@ export class GPUFlockManager {
         `
         vec4 mvPosition = modelViewMatrix * vec4( transformed, 1.0 );
         gl_Position = projectionMatrix * mvPosition;
+        `
+      )
+
+      // Fast GPU species tinting in fragment shader (no model swap overhead)
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <common>',
+        `
+        #include <common>
+        uniform float uSpeciesMode;
+        varying vec3 vSpeciesDNA;
+        `
+      )
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <map_fragment>',
+        `
+        #include <map_fragment>
+        if (uSpeciesMode > 0.5) {
+          float lum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+          float sp = uSpeciesMode;
+          if (sp > 2.5) {
+            // Mixed mode: deterministically assign sardine / tropical / mackerel-school per fish
+            sp = vSpeciesDNA.y < 0.93 ? 0.0 : (vSpeciesDNA.y < 1.07 ? 1.0 : 2.0);
+          }
+          if (sp > 0.5 && sp < 1.5) {
+            vec3 reefTint = mix(vec3(0.16, 0.88, 0.95), vec3(1.0, 0.72, 0.24), smoothstep(0.25, 0.78, lum));
+            float stripe = 0.88 + 0.12 * sin(vSpeciesDNA.z * 3.0 + lum * 12.0);
+            diffuseColor.rgb = mix(diffuseColor.rgb, reefTint * (0.45 + lum * 0.95) * stripe, 0.72);
+          } else if (sp >= 1.5) {
+            vec3 schoolTint = mix(vec3(0.14, 0.36, 0.62), vec3(0.45, 0.92, 0.82), smoothstep(0.3, 0.82, lum));
+            diffuseColor.rgb = mix(diffuseColor.rgb, schoolTint * (0.45 + lum * 0.9), 0.68);
+          }
+        }
         `
       )
     }
@@ -935,11 +1004,30 @@ export class GPUFlockManager {
     console.log('🌀 Oceanic Whirlpool triggered at center:', this.vortexCenter)
   }
 
-  public getVortexStatus(): { active: boolean; factor: number; phase: string } {
+  public setSpecies(species: string): void {
+    switch (species) {
+      case 'tropical':
+        this.uniforms.uSpeciesMode.value = 1
+        break
+      case 'school':
+        this.uniforms.uSpeciesMode.value = 2
+        break
+      case 'mixed':
+        this.uniforms.uSpeciesMode.value = 3
+        break
+      case 'sardine':
+      default:
+        this.uniforms.uSpeciesMode.value = 0
+        break
+    }
+  }
+
+  public getVortexStatus(): { active: boolean; factor: number; phase: string; center: THREE.Vector3 } {
     return {
       active: this.vortexActiveValue > 0.05,
       factor: this.vortexActiveValue,
-      phase: this.vortexPhase
+      phase: this.vortexPhase,
+      center: this.vortexCenter
     }
   }
 
@@ -1017,6 +1105,9 @@ export class GPUFlockManager {
       }
       if (r.modelScale !== undefined) {
         this.uniforms.uModelScale.value = r.modelScale * this.baseScale
+      }
+      if (r.selectedSpecies !== undefined) {
+        this.setSpecies(r.selectedSpecies)
       }
       if (this.instancedMesh && this.instancedMesh.material instanceof THREE.MeshStandardMaterial) {
         const mat = this.instancedMesh.material
@@ -1109,6 +1200,7 @@ export class GPUFlockManager {
   }
 
   public dispose(): void {
+    this.isDisposed = true
     if (this.instancedMesh) {
       this.scene.remove(this.instancedMesh)
       this.instancedMesh.geometry.dispose()

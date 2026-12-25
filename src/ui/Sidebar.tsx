@@ -50,6 +50,7 @@ const CATEGORIES: CategoryDef[] = [
     icon: '🌊',
     subtabs: [
       { id: 'water', label: 'Atmosphere' },
+      { id: 'fx', label: 'Visual FX' },
       { id: 'seabed', label: 'Seabed' }
     ]
   },
@@ -787,6 +788,164 @@ export const defaultRendering = {
                       step={0.1}
                       onChange={(v) => actions.updateParameter('rendering', 'lightingIntensity', v)}
                     />
+                  </div>
+                )}
+
+                {currentSubtab === 'fx' && (
+                  <div className="space-y-4">
+                    <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">
+                      Graphics Quality Presets
+                    </div>
+                    <div className="flex gap-1.5">
+                      {([
+                        { id: 'performance', label: 'Perf' },
+                        { id: 'balanced', label: 'Balanced' },
+                        { id: 'cinematic', label: 'Cinematic' },
+                      ] as const).map((preset) => {
+                        const isActive = (parameters.rendering.graphicsQuality ?? 'cinematic') === preset.id
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => actions.applyGraphicsQuality(preset.id)}
+                            className={`flex-1 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                              isActive
+                                ? 'bg-[#2fa1d6] border-[#2fa1d6] text-white shadow-md shadow-[#2fa1d6]/30'
+                                : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+
+                    <div className="space-y-3 pt-1">
+                      <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                        Optical Tuning
+                      </div>
+                      <Slider
+                        label="ACES Exposure"
+                        value={parameters.rendering.toneMappingExposure ?? 1.08}
+                        min={0.5}
+                        max={2.0}
+                        step={0.02}
+                        onChange={(v) => actions.updateParameter('rendering', 'toneMappingExposure', v)}
+                      />
+                      <Slider
+                        label="Water Caustics"
+                        value={parameters.rendering.causticsIntensity ?? 1.0}
+                        min={0}
+                        max={2.0}
+                        step={0.05}
+                        onChange={(v) => actions.updateParameter('rendering', 'causticsIntensity', v)}
+                      />
+                      <Slider
+                        label="Fresnel Rim Shimmer"
+                        value={parameters.rendering.fresnelIntensity ?? 1.0}
+                        min={0}
+                        max={2.0}
+                        step={0.05}
+                        onChange={(v) => actions.updateParameter('rendering', 'fresnelIntensity', v)}
+                      />
+                      <Slider
+                        label="Bloom Strength"
+                        value={parameters.rendering.bloomStrength ?? 0.28}
+                        min={0}
+                        max={1.0}
+                        step={0.02}
+                        onChange={(v) => actions.updateParameter('rendering', 'bloomStrength', v)}
+                      />
+                    </div>
+
+                    <div className="bg-white/5 p-3 rounded-xl border border-white/10 space-y-2.5">
+                      <ToggleSwitch
+                        label="Selective Bloom"
+                        description="Tight HDR halos on bright sunlit scale glints"
+                        checked={parameters.rendering.bloomEnabled ?? true}
+                        onChange={(v) => actions.updateParameter('rendering', 'bloomEnabled', v)}
+                      />
+                      <div className="border-t border-white/10 pt-2">
+                        <ToggleSwitch
+                          label="Screen-Space God Rays"
+                          description="Occluded shafts radiating from overhead sun"
+                          checked={parameters.rendering.godRaysEnabled ?? true}
+                          onChange={(v) => actions.updateParameter('rendering', 'godRaysEnabled', v)}
+                        />
+                      </div>
+                      <div className="border-t border-white/10 pt-2">
+                        <ToggleSwitch
+                          label="Snell's Window Surface"
+                          description="Refracted sky ceiling above the ocean school"
+                          checked={parameters.rendering.waterSurfaceEnabled ?? true}
+                          onChange={(v) => actions.updateParameter('rendering', 'waterSurfaceEnabled', v)}
+                        />
+                      </div>
+                      <div className="border-t border-white/10 pt-2">
+                        <ToggleSwitch
+                          label="Kelp, Corals & Reef Flora"
+                          description="Towering giant kelp, branching corals, sea fans & seagrass meadows"
+                          checked={parameters.rendering.kelpEnabled ?? true}
+                          onChange={(v) => actions.updateParameter('rendering', 'kelpEnabled', v)}
+                        />
+                      </div>
+                      <div className="border-t border-white/10 pt-2">
+                        <ToggleSwitch
+                          label="Event Bubble Streams"
+                          description="Rising bubbles from sharks, vents & whirlpools"
+                          checked={parameters.rendering.bubblesEnabled ?? true}
+                          onChange={(v) => actions.updateParameter('rendering', 'bubblesEnabled', v)}
+                        />
+                      </div>
+                      <div className="border-t border-white/10 pt-2">
+                        <ToggleSwitch
+                          label="Localized Seabed Mist"
+                          description="Soft abyssal silt haze hugging the ocean floor"
+                          checked={parameters.rendering.mistEnabled ?? true}
+                          onChange={(v) => actions.updateParameter('rendering', 'mistEnabled', v)}
+                        />
+                      </div>
+                      <div className="border-t border-white/10 pt-2">
+                        <ToggleSwitch
+                          label="Shark & School Shadows"
+                          description="Distance-softened sunlight shadows cast onto sand & corals"
+                          checked={parameters.rendering.heroShadowsEnabled ?? true}
+                          onChange={(v) => actions.updateParameter('rendering', 'heroShadowsEnabled', v)}
+                        />
+                      </div>
+                      <div className="border-t border-white/10 pt-2">
+                        <ToggleSwitch
+                          label="Seabed Contact AO"
+                          description="Soft contact darkening grounding corals, rocks & kelp holdfasts"
+                          checked={parameters.rendering.contactAoEnabled ?? true}
+                          onChange={(v) => actions.updateParameter('rendering', 'contactAoEnabled', v)}
+                        />
+                      </div>
+                      <div className="border-t border-white/10 pt-2">
+                        <ToggleSwitch
+                          label="Bioluminescent Night Dive"
+                          description="Midnight abyss, glowing coral tips, pulsing plankton & HDR bloom"
+                          checked={parameters.rendering.bioluminescenceEnabled ?? false}
+                          onChange={(v) => actions.updateParameter('rendering', 'bioluminescenceEnabled', v)}
+                        />
+                      </div>
+                      <div className="border-t border-white/10 pt-2">
+                        <ToggleSwitch
+                          label="Moon Jellyfish Bloom"
+                          description="Pulsing ghostly translucent Moon Jellyfish bloom"
+                          checked={parameters.rendering.jellyfishEnabled ?? true}
+                          onChange={(v) => actions.updateParameter('rendering', 'jellyfishEnabled', v)}
+                        />
+                      </div>
+                      <div className="border-t border-white/10 pt-2">
+                        <ToggleSwitch
+                          label="3D Volumetric Sunbeams"
+                          description="Raymarched underwater light shafts with 3D shark & school occlusion"
+                          checked={parameters.rendering.volumetricLightingEnabled ?? true}
+                          onChange={(v) => actions.updateParameter('rendering', 'volumetricLightingEnabled', v)}
+                        />
+                      </div>
+                    </div>
                   </div>
                 )}
 

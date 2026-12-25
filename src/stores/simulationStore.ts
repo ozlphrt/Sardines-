@@ -1,5 +1,40 @@
 import { create } from 'zustand'
-import { persist } from 'zustand/middleware'
+import { persist, createJSONStorage, StateStorage } from 'zustand/middleware'
+
+const memoryStorage = new Map<string, string>()
+let localStorageWriteDisabled = false
+
+const safeStorage: StateStorage = {
+  getItem: (name) => {
+    try {
+      const value = window.localStorage.getItem(name)
+      if (value !== null) return value
+    } catch {
+      // Fallback to memory storage when localStorage is unavailable
+    }
+    return memoryStorage.get(name) ?? null
+  },
+  setItem: (name, value) => {
+    memoryStorage.set(name, value)
+    if (localStorageWriteDisabled) return
+    try {
+      window.localStorage.setItem(name, value)
+    } catch {
+      localStorageWriteDisabled = true
+      console.warn(
+        'localStorage quota exceeded or unavailable; continuing with in-memory state persistence.'
+      )
+    }
+  },
+  removeItem: (name) => {
+    memoryStorage.delete(name)
+    try {
+      window.localStorage.removeItem(name)
+    } catch {
+      // Ignore storage removal errors
+    }
+  },
+}
 
 // Types - Updated for Phase 1 + Flocking system
 export interface BehaviorParams {
@@ -62,6 +97,8 @@ export interface PhysicsParams {
   maxAcceleration: number
 }
 
+export type GraphicsQuality = 'performance' | 'balanced' | 'cinematic'
+
 export interface RenderingParams {
   fishCount: number
   modelScale: number
@@ -77,6 +114,22 @@ export interface RenderingParams {
   blueFilterIntensity: number
   selectedSpecies: string
   resolutionScale?: number
+  graphicsQuality?: GraphicsQuality
+  causticsIntensity?: number
+  fresnelIntensity?: number
+  bloomEnabled?: boolean
+  bloomStrength?: number
+  godRaysEnabled?: boolean
+  toneMappingExposure?: number
+  waterSurfaceEnabled?: boolean
+  kelpEnabled?: boolean
+  bubblesEnabled?: boolean
+  mistEnabled?: boolean
+  heroShadowsEnabled?: boolean
+  contactAoEnabled?: boolean
+  bioluminescenceEnabled?: boolean
+  jellyfishEnabled?: boolean
+  volumetricLightingEnabled?: boolean
 }
 
 export interface WallParams {
@@ -188,6 +241,7 @@ export interface SimulationStore {
     updateWallParameter: (param: keyof WallParams, value: number | boolean | string) => void
     toggleSeaFloor: () => void
     updateSeaFloorParameter: (param: keyof SeaFloorParams, value: number | boolean) => void
+    applyGraphicsQuality: (quality: GraphicsQuality) => void
     cycleCamera: () => void
   }
 }
@@ -254,12 +308,12 @@ const defaultPhysics: PhysicsParams = {
 }
 
 const defaultRendering: RenderingParams = {
-  fishCount: 25000,
+  fishCount: 10000,
   modelScale: 1.8,
   lightingIntensity: 2.0,
   metalness: 0.7,
-  roughness: 0.5, // Smoothness 0.5
-  envMapIntensity: 0.2,
+  roughness: 0.45, // Slightly crisper specular glint under ACES Filmic
+  envMapIntensity: 0.9,
   emissiveIntensity: 0.05,
   fogDensity: 0.007,
   fogColor: '#05101a',
@@ -268,6 +322,22 @@ const defaultRendering: RenderingParams = {
   blueFilterIntensity: 0.5,
   selectedSpecies: 'sardine', // Options: 'sardine', 'tropical', 'school', 'mixed'
   resolutionScale: 1.0,
+  graphicsQuality: 'balanced',
+  causticsIntensity: 1.0,
+  fresnelIntensity: 1.0,
+  bloomEnabled: true,
+  bloomStrength: 0.24,
+  godRaysEnabled: false,
+  toneMappingExposure: 1.08,
+  waterSurfaceEnabled: true,
+  kelpEnabled: true,
+  bubblesEnabled: true,
+  mistEnabled: true,
+  heroShadowsEnabled: true,
+  contactAoEnabled: true,
+  bioluminescenceEnabled: false,
+  jellyfishEnabled: true,
+  volumetricLightingEnabled: false,
 }
 
 const defaultWalls: WallParams = {
@@ -309,7 +379,7 @@ const defaultPerformance: PerformanceData = {
 }
 
 const defaultCamera: CameraState = {
-  position: { x: 35, y: 22, z: 55 }, // Default position for dynamic action cam
+  position: { x: 68, y: 16, z: 0 }, // Default position for cinematic dolly view
   target: { x: 0, y: 20, z: 0 },
 }
 
@@ -319,7 +389,7 @@ const defaultUI: UIState = {
   fullscreen: false,
   activeSection: 'behavior',
   selectedBehaviorPreset: 'default',
-  selectedCameraPreset: 'action', // Default to dynamic action cam
+  selectedCameraPreset: 'dolly-cam', // Default to cinematic dolly view
 }
 
 // Store creation
@@ -387,7 +457,7 @@ export const useSimulationStore = create<SimulationStore>()(
               physics: defaultPhysics,
               rendering: {
                 ...defaultRendering,
-                fishCount: state.parameters.rendering.fishCount || 25000,
+                fishCount: state.parameters.rendering.fishCount || 10000,
               },
               walls: defaultWalls,
               seaFloor: defaultSeaFloor,
@@ -715,10 +785,76 @@ export const useSimulationStore = create<SimulationStore>()(
             },
           }))
         },
+
+        applyGraphicsQuality: (quality) => {
+          const presets: Record<GraphicsQuality, Partial<RenderingParams>> = {
+            performance: {
+              graphicsQuality: 'performance',
+              bloomEnabled: false,
+              godRaysEnabled: false,
+              causticsIntensity: 0.6,
+              fresnelIntensity: 0.7,
+              waterSurfaceEnabled: false,
+              kelpEnabled: false,
+              bubblesEnabled: false,
+              mistEnabled: false,
+              heroShadowsEnabled: false,
+              contactAoEnabled: false,
+              jellyfishEnabled: false,
+              volumetricLightingEnabled: false,
+              resolutionScale: 0.85,
+            },
+            balanced: {
+              graphicsQuality: 'balanced',
+              bloomEnabled: true,
+              bloomStrength: 0.22,
+              godRaysEnabled: false,
+              causticsIntensity: 0.9,
+              fresnelIntensity: 0.9,
+              waterSurfaceEnabled: true,
+              kelpEnabled: true,
+              bubblesEnabled: true,
+              mistEnabled: true,
+              heroShadowsEnabled: true,
+              contactAoEnabled: true,
+              jellyfishEnabled: true,
+              volumetricLightingEnabled: false,
+              resolutionScale: 1.0,
+            },
+            cinematic: {
+              graphicsQuality: 'cinematic',
+              bloomEnabled: true,
+              bloomStrength: 0.28,
+              godRaysEnabled: true,
+              causticsIntensity: 1.0,
+              fresnelIntensity: 1.0,
+              waterSurfaceEnabled: true,
+              kelpEnabled: true,
+              bubblesEnabled: true,
+              mistEnabled: true,
+              heroShadowsEnabled: true,
+              contactAoEnabled: true,
+              jellyfishEnabled: true,
+              volumetricLightingEnabled: true,
+              resolutionScale: 1.0,
+            },
+          }
+
+          set((state) => ({
+            parameters: {
+              ...state.parameters,
+              rendering: {
+                ...state.parameters.rendering,
+                ...presets[quality],
+              },
+            },
+          }))
+        },
       },
     }),
     {
       name: 'sardines-simulation-storage',
+      storage: createJSONStorage(() => safeStorage),
       partialize: (state) => ({
         parameters: state.parameters,
         ui: state.ui,
@@ -731,8 +867,8 @@ export const useSimulationStore = create<SimulationStore>()(
           state.parameters.rendering = { ...defaultRendering }
           state.parameters.physics = { ...defaultPhysics }
           state.ui.sidebarVisible = false
-          state.ui.selectedCameraPreset = 'action'
-          state.camera = { position: { x: 35, y: 22, z: 55 }, target: { x: 0, y: 20, z: 0 } }
+          state.ui.selectedCameraPreset = 'dolly-cam'
+          state.camera = { position: { x: 68, y: 16, z: 0 }, target: { x: 0, y: 20, z: 0 } }
           console.log('🌀 CIRCULAR FORMATIONS & SPEED RESET APPLIED')
         }
       },

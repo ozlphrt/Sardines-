@@ -1,6 +1,8 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js'
+import { injectWaterCaustics } from './shaders/waterCaustics.js'
+import { injectFresnelRim } from './shaders/fresnelRim.js'
 
 export interface SharkInstance {
     id: number
@@ -19,6 +21,7 @@ export interface SharkInstance {
 export class SharkRenderer {
     private scene: THREE.Scene
     private isLoaded: boolean = false
+    private isDisposed: boolean = false
     private visible: boolean = true
     private currentScale: number = 8.5
 
@@ -89,6 +92,16 @@ export class SharkRenderer {
             const modelPath = `${basePath}models/great_white_shark/scene.gltf`
 
             const gltf = await loader.loadAsync(modelPath)
+            if (this.isDisposed) {
+                gltf.scene.traverse((child) => {
+                    if (child instanceof THREE.Mesh) {
+                        child.geometry.dispose()
+                        const mats = Array.isArray(child.material) ? child.material : [child.material]
+                        mats.forEach(m => m.dispose())
+                    }
+                })
+                return
+            }
 
             // Setup double-sided materials and fog on the master GLTF scene
             gltf.scene.traverse((child) => {
@@ -100,6 +113,17 @@ export class SharkRenderer {
                         mat.side = THREE.DoubleSide
                         if ((mat as any).isMeshStandardMaterial || (mat as any).isMeshPhongMaterial || (mat as any).isMeshBasicMaterial) {
                             (mat as any).fog = true
+                        }
+                        if ((mat as any).isMeshStandardMaterial) {
+                            injectWaterCaustics(mat, { intensity: 0.55, scale: 0.014 })
+                            injectFresnelRim(mat, {
+                                color: 0x52c8f0,
+                                intensity: 0.52,
+                                power: 2.8,
+                                bottomBias: 0.25,
+                                fadeStart: 140.0,
+                                fadeEnd: 360.0,
+                            })
                         }
                         mat.needsUpdate = true
                     })
@@ -178,6 +202,16 @@ export class SharkRenderer {
             if (m) positions.push(m.position)
         }
         return positions
+    }
+
+    public getHeadings(): THREE.Vector3[] {
+        if (!this.isLoaded || !this.visible) return []
+        const headings: THREE.Vector3[] = []
+        for (let i = 0; i < this.sharks.length; i++) {
+            const s = this.sharks[i]
+            if (s.model) headings.push(s.heading)
+        }
+        return headings
     }
 
     public update(deltaTime: number): void {
@@ -272,6 +306,7 @@ export class SharkRenderer {
     }
 
     public dispose(): void {
+        this.isDisposed = true
         for (let i = 0; i < this.sharks.length; i++) {
             const model = this.sharks[i].model
             if (model) {
